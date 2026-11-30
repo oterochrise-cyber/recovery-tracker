@@ -1,9 +1,10 @@
-// Scheduled every 15 min (netlify.toml). Sends: 8am briefing nudge, 2pm + 6pm contextual
-// words, 9:30pm close-the-day — deduped per day via a pushlog doc. ?test=1&key=... sends immediately.
+// Scheduled every 15 min (netlify.toml). Sends at his LOCAL time: 7:30am briefing, 1pm + 5pm words,
+// 9:30pm close-the-day, 10:45pm last word — deduped per day via a pushlog doc. ?test=1&key=... sends immediately.
 const webpush = require("web-push");
 const admin = require("firebase-admin");
 const { buildCtx, pickQuote } = require("../lib/quotes");
 const { loadTrackerJson } = require("../lib/trackerStore");
+const { localNow } = require("../lib/localTime");
 
 function init() {
   if (!admin.apps.length) {
@@ -36,10 +37,9 @@ exports.handler = async (event) => {
       const pushDoc = await db.doc("users/" + u.id + "/tracker/push").get();
       if (!pushDoc.exists || !pushDoc.data().sub || pushDoc.data().enabled === false) continue;
       const sub = JSON.parse(pushDoc.data().sub);
-      const tz = pushDoc.data().tz != null ? +pushDoc.data().tz : -4;
-      const local = new Date(Date.now() + tz * 3600 * 1000);
-      const hh = local.getUTCHours(), mm = local.getUTCMinutes();
-      const today = local.toISOString().slice(0, 10);
+      // DST-safe local time: zone name (tzName) if the app saved one, otherwise Eastern. The old fixed
+      // offset (tz) went stale at the Nov 1 clock change and sent everything an hour early.
+      const { today, hh, mm } = localNow(pushDoc.data().tzName, pushDoc.data().tz);
       let slotId = null;
       if (isTest) slotId = "test";
       else if (hh === 7 && mm >= 30 && mm < 45) slotId = "morning";  // moved from 8:00 at his request (Aug 10)

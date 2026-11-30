@@ -1668,8 +1668,8 @@ $("#notifEnable").onclick=async()=>{
     if(perm!=="granted"){st.textContent="Permission not granted — enable in iOS Settings → Notifications → Recovery.";return;}
     const reg=await navigator.serviceWorker.ready;
     const sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:b64ToU8(VAPID_PUBLIC)});
-    await cloud.fns.setDoc(cloud.fns.doc(cloud.db,"users",cloud.user.uid,"tracker","push"),{sub:JSON.stringify(sub),tz:-(new Date().getTimezoneOffset()/60),enabled:true,updated:Date.now()});
-    st.textContent="Enabled ✓ — 8am briefing, 2pm & 6pm words, 9:30pm close-the-day.";
+    await cloud.fns.setDoc(cloud.fns.doc(cloud.db,"users",cloud.user.uid,"tracker","push"),{sub:JSON.stringify(sub),tz:-(new Date().getTimezoneOffset()/60),tzName:(Intl.DateTimeFormat().resolvedOptions().timeZone||""),enabled:true,updated:Date.now()});
+    st.textContent="Enabled ✓ — 7:30am briefing, 1pm & 5pm words, 9:30pm close-the-day, 10:45pm last word.";
     flash("Notifications on 🔔");
   }catch(e){st.textContent="Couldn't enable: "+e.message;logErr("push sub: "+e.message);}
 };
