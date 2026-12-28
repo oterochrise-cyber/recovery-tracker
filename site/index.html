@@ -519,7 +519,7 @@
 </div>
 
 <script>
-(function(){
+(async function(){
 "use strict";
 const KEY="recoveryTracker.v2";
 const BAKED_FB_CONFIG={
@@ -536,14 +536,129 @@ const $=s=>document.querySelector(s),$$=s=>Array.from(document.querySelectorAll(
 function el(t,c,h){const e=document.createElement(t);if(c)e.className=c;if(h!=null)e.innerHTML=h;return e;}
 
 /* ---------- storage ---------- */
-function load(){try{return JSON.parse(localStorage.getItem(KEY))||{}}catch(e){return{}}}
+/* ===== LOCAL STORE v2 (Dec 28 2026) =====
+   The tracker's on-phone copy lives in IndexedDB (no ~5 MB cap). localStorage was its old home.
+   Rules this code keeps:
+   1. IndexedDB is never written before it has been read successfully — a copy we couldn't read is never overwritten.
+   2. The old localStorage copy is removed only after its exact text is stored in IndexedDB and read back identical,
+      and the current data is stored and read back identical too.
+   3. If IndexedDB can't be used, the app keeps saving to localStorage the way it always did.
+   4. Any localStorage copy found at start-up is merged in (union, newest wins) — never ignored. */
+const IDB_NAME="recoveryTracker",IDB_STORE="kv",IDB_KEY="db",IDB_TIMEOUT=3000;
+const local={mode:"starting",ok:false,legacy:false,lastSave:0,lastErr:"",chars:0,moved:"",warned:false,persisted:null};
+let idbConn=null;
+function idbTimeout(p,what){return new Promise((res,rej)=>{const t=setTimeout(()=>{const e=new Error(what+" timed out");e.timedOut=true;rej(e);},IDB_TIMEOUT);p.then(v=>{clearTimeout(t);res(v);},e=>{clearTimeout(t);rej(e);});});}
+function idbOpen(){
+  if(idbConn)return Promise.resolve(idbConn);
+  return idbTimeout(new Promise((res,rej)=>{
+    let rq;try{if(!window.indexedDB)throw new Error("IndexedDB not available");rq=indexedDB.open(IDB_NAME,1);}catch(e){rej(e);return;}
+    rq.onupgradeneeded=()=>{if(!rq.result.objectStoreNames.contains(IDB_STORE))rq.result.createObjectStore(IDB_STORE);};
+    rq.onsuccess=()=>{const c=rq.result;c.onclose=()=>{if(idbConn===c)idbConn=null;};c.onversionchange=()=>{try{c.close();}catch(x){}if(idbConn===c)idbConn=null;};idbConn=c;res(c);};
+    rq.onerror=()=>rej(rq.error||new Error("IndexedDB open failed"));
+    rq.onblocked=()=>rej(new Error("IndexedDB open blocked"));
+  }),"IndexedDB open");
+}
+function idbDrop(){try{if(idbConn)idbConn.close();}catch(x){}idbConn=null;}
+async function idbTx(mode,fn){                    // one transaction; resolves only when it has fully committed
+  const c=await idbOpen();
+  return idbTimeout(new Promise((res,rej)=>{
+    let tx,out;try{tx=c.transaction(IDB_STORE,mode);}catch(e){rej(e);return;}
+    try{const rq=fn(tx.objectStore(IDB_STORE));if(rq)rq.onsuccess=()=>{out=rq.result;};}catch(e){try{tx.abort();}catch(x){}rej(e);return;}
+    tx.oncomplete=()=>res(out);
+    tx.onerror=tx.onabort=()=>rej(tx.error||new Error("IndexedDB "+mode+" failed"));
+  }),"IndexedDB "+mode);
+}
+async function idbTry(mode,fn){                   // iOS can drop the connection while the app sits in the background — reopen once and retry
+  try{return await idbTx(mode,fn);}catch(e){if(e&&e.timedOut)throw e;idbDrop();return await idbTx(mode,fn);}   // a hang is not retried — the caller falls back
+}
+const idbGet=k=>idbTry("readonly",st=>st.get(k));
+const idbSet=(k,v)=>idbTry("readwrite",st=>{st.put(v,k);});
+const idbDel=k=>idbTry("readwrite",st=>{st.delete(k);});
+const idbKeys=()=>idbTry("readonly",st=>st.getAllKeys());
+function lsFallback(json){                        // old home — used only while IndexedDB can't be
+  try{localStorage.setItem(KEY,json);localStorage.setItem("rt.lsAt",String(Date.now()));local.legacy=true;local.lastSave=Date.now();return true;}
+  catch(e){local.lastErr="localStorage: "+(e.name||e.message);return false;}
+}
+function localWarn(msg){logErr("local store: "+msg);if(!local.warned){try{flash("⚠️ Couldn't save on this phone — "+(cloud.user?"still syncing to the cloud. ":"")+"Mention this to Claude");local.warned=true;}catch(x){}}}
+let persistChain=Promise.resolve(),persistSeq=0;
+function persistLocal(verify){                    // call after every change to DB. Resolves true once the on-phone copy is written.
+  let json;try{json=JSON.stringify(DB);}catch(e){localWarn("serialize: "+e.message);return Promise.resolve(false);}
+  local.chars=json.length;
+  if(!local.ok){const ok=lsFallback(json);if(!ok)localWarn(local.lastErr);return Promise.resolve(ok);}   // rule 1
+  const seq=++persistSeq;
+  const run=async()=>{
+    if(seq!==persistSeq&&!verify)return true;     // a newer save is queued right behind this one and carries everything
+    try{
+      await idbSet(IDB_KEY,{json:json,at:Date.now(),chars:json.length});
+      if(verify){const back=await idbGet(IDB_KEY);if(!back||back.json!==json)throw new Error("read-back did not match");}
+      local.lastSave=Date.now();local.lastErr="";return true;
+    }catch(e){local.lastErr=String(e&&e.message||e);const ok=lsFallback(json);localWarn(local.lastErr+(ok?" (kept in localStorage instead)":" (and localStorage is full)"));return false;}
+  };
+  persistChain=persistChain.then(run,run);
+  return persistChain;
+}
+async function retireLegacy(){                    // rule 2 — move the old localStorage copy into IndexedDB, verify, then free localStorage
+  let legacyStr=null;try{legacyStr=localStorage.getItem(KEY);}catch(e){}
+  if(!legacyStr){local.legacy=false;return;}
+  if(!local.ok)return;
+  try{
+    const lg=JSON.parse(legacyStr);
+    const short=["events","activities","whoopImports"].some(c=>(DB[c]||[]).length<(lg[c]||[]).length)||["morning","nightly","goals","journal"].some(c=>Object.keys(DB[c]||{}).length<Object.keys(lg[c]||{}).length);
+    if(short)throw new Error("current data is missing entries the old copy has — old copy left in place");
+    const k="legacy-localStorage-"+new Date().toISOString();
+    await idbSet(k,{json:legacyStr,at:Date.now(),chars:legacyStr.length});
+    const back=await idbGet(k);
+    if(!back||back.json!==legacyStr)throw new Error("old copy did not read back identical — left in place");
+    if(!(await persistLocal(true)))throw new Error("current data did not verify — old copy left in place");
+    if(localStorage.getItem(KEY)!==legacyStr)return;            // it changed while we worked — next start-up handles it
+    localStorage.removeItem(KEY);localStorage.removeItem("rt.lsAt");
+    local.legacy=false;local.moved=new Date().toISOString();
+    try{localStorage.setItem("rt.store",JSON.stringify({moved:local.moved,chars:legacyStr.length}));}catch(x){}
+    const olds=(await idbKeys()).filter(x=>String(x).indexOf("legacy-localStorage-")===0).sort();   // keep the first ever + the 2 newest frozen copies
+    for(const o of olds.slice(1,-2))await idbDel(o);
+  }catch(e){logErr("move to IndexedDB: "+(e&&e.message||e));}
+}
+async function loadLocal(){
+  let legacyStr=null,legacy=null,legacyAt=0;
+  try{legacyStr=localStorage.getItem(KEY);legacyAt=+localStorage.getItem("rt.lsAt")||0;}catch(e){}
+  if(legacyStr){try{legacy=JSON.parse(legacyStr);}catch(e){legacy=null;}}
+  local.legacy=!!legacyStr;
+  try{local.moved=(JSON.parse(localStorage.getItem("rt.store")||"{}").moved)||"";}catch(e){}
+  let rec=null,base=null;
+  try{rec=await idbGet(IDB_KEY);local.ok=true;local.mode="IndexedDB";}
+  catch(e){local.ok=false;local.mode="localStorage";local.lastErr="read: "+String(e&&e.message||e);}
+  if(local.ok&&rec){
+    try{base=JSON.parse(rec.json);if(!base||typeof base!=="object")throw new Error("not an object");}
+    catch(e){base=null;                             // unreadable copy: set it aside under its own name before anything can replace it
+      try{await idbSet("db.unreadable-"+new Date().toISOString(),rec);local.lastErr="stored copy unreadable — set aside";}
+      catch(x){local.ok=false;local.mode="localStorage";local.lastErr="stored copy unreadable";}}
+  }
+  if(base&&legacy)return (legacyAt>(rec.at||0))?mergeDB(legacy,base):mergeDB(base,legacy);   // rule 4
+  return base||legacy||{};
+}
+let idbRecovering=false;
+async function recoverIdb(){                      // IndexedDB wasn't readable at start-up: keep trying, and merge before ever writing (rule 1)
+  if(local.ok||idbRecovering)return;idbRecovering=true;
+  try{
+    const rec=await idbGet(IDB_KEY);
+    if(rec){const base=JSON.parse(rec.json);if(base&&typeof base==="object")DB=mergeDB(DB,base);}
+    local.ok=true;local.mode="IndexedDB";local.lastErr="";
+    await persistLocal(true);renderAll();await retireLegacy();
+  }catch(e){local.lastErr="read: "+String(e&&e.message||e);}
+  idbRecovering=false;
+}
+/* ===== LOCAL STORE v2 END ===== */
 let cloud={user:null,ref:null,fns:{}};
-function save(skipCloud){localStorage.setItem(KEY,JSON.stringify(DB));if(!skipCloud&&cloud.user)cloudPush();}
-let DB=load();
+function save(skipCloud){persistLocal();if(!skipCloud&&cloud.user)cloudPush();}
+let DB=await loadLocal();
 DB.settings=DB.settings||{}; DB.morning=DB.morning||{}; DB.nightly=DB.nightly||{};
 DB.events=DB.events||[]; DB.activities=DB.activities||[]; DB.goals=DB.goals||{}; DB.journal=DB.journal||{}; DB.whoopImports=DB.whoopImports||[];
 if(!DB.settings.startDate)DB.settings.startDate=todayISO();
 save();
+if(local.ok)retireLegacy();
+else{if(local.lastErr)setTimeout(()=>logErr("local store: "+local.lastErr),0);setTimeout(recoverIdb,10000);setTimeout(recoverIdb,60000);}
+document.addEventListener("visibilitychange",()=>{if(!document.hidden&&!local.ok)recoverIdb();});
+try{if(navigator.storage&&navigator.storage.persist)navigator.storage.persist().then(p=>{local.persisted=p;},()=>{});}catch(e){}
 
 /* ---------- dates ---------- */
 function todayISO(){return isoOf(new Date())}
@@ -1588,12 +1703,12 @@ function cloudPush(){
       // and if the cloud copy can't be read cleanly, stop: never overwrite what we couldn't read
       const cj=await loadCloudJson();
       if(cj!==null){let c;try{c=JSON.parse(cj);}catch(x){throw new Error("cloud copy unreadable — not overwriting it");}
-        DB=mergeDB(DB,c);localStorage.setItem(KEY,JSON.stringify(DB));}
+        DB=mergeDB(DB,c);persistLocal();}
       const payload=JSON.stringify(DB);
-      const r=await writeChunked(STORE_DOC,payload,{device:navigator.platform||""});
+      const r=await writeChunked(STORE_DOC,payload,{device:(navigator.platform||"")+" · "+local.mode+(local.legacy?" + old copy":"")});
       cloudStatus("Synced ✓ "+new Date().toLocaleTimeString()+" · "+r.parts+(r.parts>1?" parts":" part")+" · "+r.sha.slice(0,8));
       localStorage.setItem("rt.lastPush",String(Date.now()));
-      if(payload.length>2000000&&!window._sizeWarned){window._sizeWarned=true;flash("⚠️ Data at "+(payload.length/1e6).toFixed(1)+"M characters — mention this to Claude");}
+      if(payload.length>6000000&&!window._sizeWarned){window._sizeWarned=true;flash("⚠️ Data at "+(payload.length/1e6).toFixed(1)+"M characters — mention this to Claude");}
       maybeSnapshot();
     }catch(e){cloudStatus("⚠️ Sync error: "+e.message);logErr("push: "+e.message);flash("⚠️ Sync error — "+e.message);}
   },1500);
@@ -1686,7 +1801,7 @@ async function maybeSnapshot(){
   if(DB.settings.lastSnapDay===CUR)return;
   try{
     await writeChunked("snapv2-"+CUR,JSON.stringify(DB),{kind:"snap"});
-    DB.settings.lastSnapDay=CUR;localStorage.setItem(KEY,JSON.stringify(DB));
+    DB.settings.lastSnapDay=CUR;persistLocal();
     // keep the 14 newest snapshots in the chunked format; older single-document snapshots are left exactly as they are
     const qs=await cloud.fns.getDocs(cloud.fns.query(cloud.fns.collection(cloud.db,"users",cloud.user.uid,"tracker"),cloud.fns.where("kind","==","snap")));
     const snaps=[];qs.forEach(d=>snaps.push({id:d.id,parts:d.data().parts||0}));
@@ -1716,7 +1831,7 @@ $("#snapBtn").onclick=async()=>{
         else{const sd=await cloud.fns.getDoc(trackerDoc(b.dataset.id));if(!sd.exists()||!sd.data().json)throw new Error("snapshot missing");txt=sd.data().json;}
         DB=JSON.parse(txt);
         DB.settings=DB.settings||{};DB.morning=DB.morning||{};DB.nightly=DB.nightly||{};DB.events=DB.events||[];DB.activities=DB.activities||[];DB.goals=DB.goals||{};DB.journal=DB.journal||{};DB.whoopImports=DB.whoopImports||[];
-        localStorage.setItem(KEY,JSON.stringify(DB));
+        await persistLocal(true);
         await writeChunked(STORE_DOC,JSON.stringify(DB),{device:"restore"});
         renderAll();flash("Restored from "+b.dataset.label+" ✓");
       }catch(e){flash("Restore failed: "+e.message);logErr("restore: "+e.message);}
@@ -1736,7 +1851,10 @@ function diagData(){
     signedIn:cloud.user?(cloud.user.email||"yes"):"no",
     lastPush:localStorage.getItem("rt.lastPush")?new Date(+localStorage.getItem("rt.lastPush")).toLocaleString():"—",
     lastPull:localStorage.getItem("rt.lastPull")?new Date(+localStorage.getItem("rt.lastPull")).toLocaleString():"—",
-    dataKB:Math.round(size/1024), pctOfLimit:Math.round(size*100/1048576),
+    dataKB:Math.round(size/1024),
+    savedOnPhone:local.mode+(local.ok?"":" (IndexedDB not readable)"), lastLocalSave:local.lastSave?new Date(local.lastSave).toLocaleString():"—",
+    oldLocalStorageCopy:local.legacy?"still there":"none", movedToIndexedDB:local.moved?new Date(local.moved).toLocaleString():"—",
+    storageProtected:local.persisted==null?"—":(local.persisted?"yes":"no"), localError:local.lastErr||"none",
     events:DB.events.length, mornings:Object.keys(DB.morning).length, nights:Object.keys(DB.nightly).length,
     lastSnapshot:DB.settings.lastSnapDay||"—",
     online:navigator.onLine, ua:navigator.userAgent.slice(0,90),
@@ -1749,7 +1867,10 @@ $("#diagBtn").onclick=async()=>{
   try{const r=await fetch("/version.txt?cb="+Date.now(),{cache:"no-store"});if(r.ok)d.liveBuild=(await r.text()).trim();}catch(e){}
   box.innerHTML=kvRow("Live build",d.liveBuild||"—")+kvRow("Loaded build",d.loadedBuild)+
     kvRow("Signed in",d.signedIn)+kvRow("Last push",d.lastPush)+kvRow("Last pull",d.lastPull)+
-    kvRow("Data size",d.dataKB+" KB · "+d.pctOfLimit+"% of limit")+
+    kvRow("Data size",d.dataKB+" KB")+
+    kvRow("Saved on this phone",d.savedOnPhone)+kvRow("Last save on phone",d.lastLocalSave)+
+    kvRow("Old copy (localStorage)",d.oldLocalStorageCopy)+kvRow("Moved to new storage",d.movedToIndexedDB)+
+    (d.localError!=="none"?kvRow("Storage note",d.localError):"")+
     kvRow("Events / mornings / nights",d.events+" / "+d.mornings+" / "+d.nights)+
     kvRow("Last snapshot",d.lastSnapshot)+kvRow("Online",d.online?"yes":"no")+
     (d.errors.length?'<div class="section-label" style="margin:12px 0 6px">Recent errors</div>'+d.errors.slice().reverse().map(e=>'<div class="mini" style="margin-bottom:4px">'+esc(e.t.slice(5,19).replace("T"," "))+' — '+esc(e.m)+'</div>').join(""):'<div class="mini" style="margin-top:10px">No recent errors ✓</div>');
